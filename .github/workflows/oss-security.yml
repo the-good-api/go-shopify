@@ -1,0 +1,599 @@
+name: OSS Security Scan
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Scan mode: full (entire repo) or diff (vs default branch)"
+        required: false
+        default: "full"
+        type: choice
+        options:
+          - full
+          - diff
+
+concurrency:
+  group: oss-security-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  pull-requests: write
+
+env:
+  NON_BLOCKING: "true"
+  TRIVY_VERSION: "0.77.0"
+  OPENGREP_VERSION: "2.1.0"
+  GOSEC_VERSION: "2.30.0"
+  GOVULNCHECK_VERSION: "v1.10.0"
+
+jobs:
+  oss-security-scan:
+    name: OSS Security (Trivy + Opengrep + gosec + govulncheck)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine scan scope
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_MODE: ${{ inputs.mode }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          MODE="diff"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            MODE="${INPUT_MODE:-full}"
+          fi
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+
+          HAS_GO="false"
+          [ -f go.mod ] && HAS_GO="true"
+          echo "has_go=$HAS_GO" >> "$GITHUB_OUTPUT"
+
+          if [ "$MODE" = "full" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "run_go=$HAS_GO" >> "$GITHUB_OUTPUT"
+            echo "run_govuln=$HAS_GO" >> "$GITHUB_OUTPUT"
+            echo "manifest_changed=true" >> "$GITHUB_OUTPUT"
+            echo "base_ref=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          BASE_REF=""
+          if [ -n "$PR_BASE_SHA" ] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+            BASE_REF="$PR_BASE_SHA"
+          elif [ -n "$DEFAULT_BRANCH" ] && git rev-parse --verify "origin/$DEFAULT_BRANCH" >/dev/null 2>&1; then
+            BASE_REF="origin/$DEFAULT_BRANCH"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            BASE_REF="HEAD~1"
+          fi
+          echo "base_ref=$BASE_REF" >> "$GITHUB_OUTPUT"
+
+          if [ -z "$BASE_REF" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "run_go=false" >> "$GITHUB_OUTPUT"
+            echo "run_govuln=false" >> "$GITHUB_OUTPUT"
+            echo "manifest_changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          mapfile -t CHANGED < <(git diff --name-only --diff-filter=ACMR "$BASE_REF...HEAD")
+          if [ "${#CHANGED[@]}" -eq 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "run_go=false" >> "$GITHUB_OUTPUT"
+            echo "run_govuln=false" >> "$GITHUB_OUTPUT"
+            echo "manifest_changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          NON_DOC="false"
+          GO_CHANGED="false"
+          GOMOD_CHANGED="false"
+          MANIFEST_CHANGED="false"
+          for f in "${CHANGED[@]}"; do
+            [ ! -f "$f" ] && continue
+            base="$(basename "$f")"
+            case "$f" in
+              *.md|*.mdx|*.png|*.jpg|*.jpeg|*.gif|*.webp|*.svg|*.txt|*.pdf) ;;
+              *) NON_DOC="true" ;;
+            esac
+            case "$f" in
+              *.go) GO_CHANGED="true" ;;
+            esac
+            case "$base" in
+              go.mod|go.sum) GOMOD_CHANGED="true"; MANIFEST_CHANGED="true" ;;
+              Dockerfile*|*.dockerfile|package.json|package-lock.json|yarn.lock|pnpm-lock.yaml|requirements*.txt|Pipfile.lock|poetry.lock|Gemfile.lock|composer.lock|Cargo.lock)
+                MANIFEST_CHANGED="true" ;;
+            esac
+          done
+
+          if [ "$NON_DOC" = "false" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ "$HAS_GO" = "true" ] && [ "$GO_CHANGED" = "true" ]; then
+            echo "run_go=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_go=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ "$HAS_GO" = "true" ] && [ "$GOMOD_CHANGED" = "true" ]; then
+            echo "run_govuln=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_govuln=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "manifest_changed=$MANIFEST_CHANGED" >> "$GITHUB_OUTPUT"
+
+      - name: Record docs-only skip
+        if: steps.scope.outputs.skip == 'true'
+        run: |
+          echo "### OSS Security Scan" >> "$GITHUB_STEP_SUMMARY"
+          echo "Skipped — no non-documentation code or manifest changes detected." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Get cache date key
+        if: steps.scope.outputs.skip != 'true'
+        id: cache-date
+        run: echo "day=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache scanner binaries and rules
+        if: steps.scope.outputs.skip != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/oss-security-tools
+          key: oss-sec-tools-v2-${{ runner.os }}-trivy-${{ env.TRIVY_VERSION }}-og-${{ env.OPENGREP_VERSION }}-gosec-${{ env.GOSEC_VERSION }}-gv-${{ env.GOVULNCHECK_VERSION }}-${{ steps.cache-date.outputs.day }}
+          restore-keys: |
+            oss-sec-tools-v2-${{ runner.os }}-trivy-${{ env.TRIVY_VERSION }}-og-${{ env.OPENGREP_VERSION }}-gosec-${{ env.GOSEC_VERSION }}-gv-${{ env.GOVULNCHECK_VERSION }}-
+
+      - name: Cache Trivy vulnerability DB
+        if: steps.scope.outputs.skip != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/trivy
+          key: trivy-db-${{ runner.os }}-${{ steps.cache-date.outputs.day }}
+          restore-keys: |
+            trivy-db-${{ runner.os }}-
+
+      - name: Set up Go (when Go files or go.mod in scope)
+        if: steps.scope.outputs.skip != 'true' && (steps.scope.outputs.run_go == 'true' || steps.scope.outputs.run_govuln == 'true')
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: true
+
+      - name: Install OSS scanners
+        if: steps.scope.outputs.skip != 'true'
+        env:
+          RUN_GO: ${{ steps.scope.outputs.run_go }}
+          RUN_GOVULN: ${{ steps.scope.outputs.run_govuln }}
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="${HOME}/.cache/oss-security-tools"
+          mkdir -p "$TOOLS_DIR/bin"
+
+          if [ ! -x "$TOOLS_DIR/bin/trivy" ]; then
+            curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+              | tar -xz -C "$TOOLS_DIR/bin" trivy
+            chmod +x "$TOOLS_DIR/bin/trivy"
+          fi
+
+          if [ ! -x "$TOOLS_DIR/bin/opengrep" ]; then
+            curl -fsSL "https://github.com/opengrep/opengrep/releases/download/v${OPENGREP_VERSION}/opengrep_linux_x86" \
+              -o "$TOOLS_DIR/bin/opengrep"
+            chmod +x "$TOOLS_DIR/bin/opengrep"
+          fi
+
+          if [ ! -d "$TOOLS_DIR/opengrep-rules/.git" ]; then
+            rm -rf "$TOOLS_DIR/opengrep-rules"
+            git clone --depth 1 https://github.com/opengrep/opengrep-rules.git "$TOOLS_DIR/opengrep-rules"
+          fi
+
+          if [ "$RUN_GO" = "true" ] && [ ! -x "$TOOLS_DIR/bin/gosec" ]; then
+            curl -fsSL "https://github.com/securego/gosec/releases/download/v${GOSEC_VERSION}/gosec_${GOSEC_VERSION}_linux_amd64.tar.gz" \
+              | tar -xz -C "$TOOLS_DIR/bin" gosec
+            chmod +x "$TOOLS_DIR/bin/gosec"
+          fi
+
+          if [ "$RUN_GOVULN" = "true" ] && [ ! -x "$TOOLS_DIR/bin/govulncheck" ]; then
+            GOBIN="$TOOLS_DIR/bin" go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          fi
+
+      - name: Run OSS scanners in parallel
+        id: scan
+        if: steps.scope.outputs.skip != 'true'
+        env:
+          MODE: ${{ steps.scope.outputs.mode }}
+          BASE_REF: ${{ steps.scope.outputs.base_ref }}
+          RUN_GO: ${{ steps.scope.outputs.run_go }}
+          RUN_GOVULN: ${{ steps.scope.outputs.run_govuln }}
+          MANIFEST_CHANGED: ${{ steps.scope.outputs.manifest_changed }}
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="${HOME}/.cache/oss-security-tools"
+          OUT_DIR="${RUNNER_TEMP}/oss-scan-out"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+
+          CHANGED_FILES=()
+          GO_FILES=()
+          JS_FILES=()
+          PY_FILES=()
+          PHP_FILES=()
+          DOCKER_FILES=()
+          TF_FILES=()
+          GO_PKGS=()
+
+          if [ "$MODE" = "diff" ]; then
+            git diff --name-only --diff-filter=ACMR "$BASE_REF...HEAD" > "$OUT_DIR/changed_all.txt"
+            git diff -U0 --diff-filter=ACMR "$BASE_REF...HEAD" > "$OUT_DIR/changed.patch"
+            while IFS= read -r f; do
+              [ -n "$f" ] && [ -f "$f" ] && CHANGED_FILES+=("$f")
+            done < "$OUT_DIR/changed_all.txt"
+
+            for f in "${CHANGED_FILES[@]}"; do
+              base="$(basename "$f")"
+              case "$f" in
+                *.go) GO_FILES+=("$f") ;;
+                *.js|*.jsx|*.ts|*.tsx|*.mjs|*.cjs) JS_FILES+=("$f") ;;
+                *.py) PY_FILES+=("$f") ;;
+                *.php) PHP_FILES+=("$f") ;;
+                *.tf|*.tfvars) TF_FILES+=("$f") ;;
+              esac
+              case "$base" in
+                Dockerfile*|*.dockerfile) DOCKER_FILES+=("$f") ;;
+              esac
+            done
+
+            if [ "${#GO_FILES[@]}" -gt 0 ] && [ -f go.mod ]; then
+              while IFS= read -r d; do
+                [ -n "$d" ] && GO_PKGS+=("./$d")
+              done < <(for f in "${GO_FILES[@]}"; do dirname "$f"; done | sort -u)
+            fi
+          fi
+
+          build_opengrep_rules() {
+            local want_go="$1" want_js="$2" want_py="$3" want_php="$4" want_dk="$5" want_tf="$6"
+            local dirs=()
+            [ "$want_go" -eq 1 ] && dirs+=(go/lang/security go/gorilla/security go/jwt-go/security go/template/security go/grpc/security go/gorm/security)
+            [ "$want_js" -eq 1 ] && dirs+=(javascript/lang/security javascript/browser/security javascript/express/security javascript/jsonwebtoken/security javascript/jose/security typescript/lang/security typescript/react/security)
+            [ "$want_py" -eq 1 ] && dirs+=(python/lang/security)
+            [ "$want_php" -eq 1 ] && dirs+=(php/lang/security)
+            [ "$want_dk" -eq 1 ] && dirs+=(dockerfile/security)
+            [ "$want_tf" -eq 1 ] && dirs+=(terraform/lang/security)
+            for rel in "${dirs[@]}"; do
+              if [ -d "$TOOLS_DIR/opengrep-rules/$rel" ]; then
+                printf '%s\n' "-f" "$TOOLS_DIR/opengrep-rules/$rel"
+              fi
+            done
+          }
+
+          PIDS=()
+
+          # 1. Trivy
+          (
+            t0=$(date +%s)
+            if [ "$MODE" = "full" ]; then
+              SKIP_ARGS=(--skip-dirs node_modules --skip-dirs .git --skip-dirs vendor --skip-dirs dist --skip-dirs build --skip-dirs .next --skip-dirs .shopify)
+              while IFS= read -r nm; do
+                [ -n "$nm" ] && SKIP_ARGS+=(--skip-dirs "$nm")
+              done < <(find . -maxdepth 4 -type d \( -name node_modules -o -name dist -o -name build -o -name .next \) 2>/dev/null | sed 's|^\./||')
+              "$TOOLS_DIR/bin/trivy" fs --scanners vuln,misconfig,secret --severity HIGH,CRITICAL "${SKIP_ARGS[@]}" --quiet --format json -o "$OUT_DIR/trivy.json" . 2>"$OUT_DIR/trivy.err" || true
+            else
+              SCANNERS="secret,misconfig"
+              [ "$MANIFEST_CHANGED" = "true" ] && SCANNERS="vuln,misconfig,secret"
+              STAGE="$OUT_DIR/trivy-stage"
+              mkdir -p "$STAGE"
+              for f in "${CHANGED_FILES[@]}"; do
+                mkdir -p "$STAGE/$(dirname "$f")"
+                cp "$f" "$STAGE/$f"
+                # Copy sibling lockfiles when a manifest changes so Trivy resolves transitive deps
+                dir="$(dirname "$f")"
+                case "$(basename "$f")" in
+                  go.mod) [ -f "$dir/go.sum" ] && cp "$dir/go.sum" "$STAGE/$dir/go.sum" ;;
+                  package.json)
+                    for lf in yarn.lock package-lock.json pnpm-lock.yaml; do
+                      [ -f "$dir/$lf" ] && cp "$dir/$lf" "$STAGE/$dir/$lf"
+                    done ;;
+                esac
+              done
+              "$TOOLS_DIR/bin/trivy" fs --scanners "$SCANNERS" --severity HIGH,CRITICAL --quiet --format json -o "$OUT_DIR/trivy.json" "$STAGE" 2>"$OUT_DIR/trivy.err" || true
+            fi
+            echo "$(($(date +%s) - t0))" > "$OUT_DIR/trivy.secs"
+          ) &
+          PIDS+=($!)
+
+          # 2. Opengrep SAST
+          (
+            t0=$(date +%s)
+            if [ "$MODE" = "full" ]; then
+              has_go=0; [ -f go.mod ] && has_go=1
+              has_js=0; find . -maxdepth 3 -name package.json -not -path '*/node_modules/*' 2>/dev/null | grep -q . && has_js=1
+              has_py=0; find . -maxdepth 3 -name '*.py' -not -path '*/node_modules/*' 2>/dev/null | grep -q . && has_py=1
+              has_php=0; find . -maxdepth 3 -name '*.php' -not -path '*/vendor/*' 2>/dev/null | grep -q . && has_php=1
+              has_dk=0; find . -maxdepth 2 -name 'Dockerfile*' 2>/dev/null | grep -q . && has_dk=1
+              has_tf=0; find . -maxdepth 3 -name '*.tf' 2>/dev/null | grep -q . && has_tf=1
+              RULE_ARGS=()
+              while IFS= read -r line; do [ -n "$line" ] && RULE_ARGS+=("$line"); done < <(build_opengrep_rules "$has_go" "$has_js" "$has_py" "$has_php" "$has_dk" "$has_tf")
+              if [ "${#RULE_ARGS[@]}" -gt 0 ]; then
+                "$TOOLS_DIR/bin/opengrep" scan "${RULE_ARGS[@]}" \
+                  --exclude 'node_modules' --exclude 'dist' --exclude 'build' --exclude '.next' \
+                  --exclude 'vendor' --exclude '*.min.js' --exclude '*_test.go' --exclude '*.test.*' \
+                  --json -o "$OUT_DIR/opengrep.json" --quiet . 2>"$OUT_DIR/opengrep.err" || true
+              fi
+            else
+              TARGETS=()
+              want_go=0; want_js=0; want_py=0; want_php=0; want_dk=0; want_tf=0
+              for f in ${GO_FILES[@]+"${GO_FILES[@]}"}; do [[ "$f" != *_test.go ]] && TARGETS+=("$f") && want_go=1; done
+              for f in ${JS_FILES[@]+"${JS_FILES[@]}"}; do [[ "$f" != *.test.* && "$f" != *.spec.* && "$f" != *.min.js ]] && TARGETS+=("$f") && want_js=1; done
+              for f in ${PY_FILES[@]+"${PY_FILES[@]}"}; do TARGETS+=("$f"); want_py=1; done
+              for f in ${PHP_FILES[@]+"${PHP_FILES[@]}"}; do TARGETS+=("$f"); want_php=1; done
+              for f in ${DOCKER_FILES[@]+"${DOCKER_FILES[@]}"}; do TARGETS+=("$f"); want_dk=1; done
+              for f in ${TF_FILES[@]+"${TF_FILES[@]}"}; do TARGETS+=("$f"); want_tf=1; done
+              if [ "${#TARGETS[@]}" -gt 0 ]; then
+                RULE_ARGS=()
+                while IFS= read -r line; do [ -n "$line" ] && RULE_ARGS+=("$line"); done < <(build_opengrep_rules "$want_go" "$want_js" "$want_py" "$want_php" "$want_dk" "$want_tf")
+                if [ "${#RULE_ARGS[@]}" -gt 0 ]; then
+                  "$TOOLS_DIR/bin/opengrep" scan "${RULE_ARGS[@]}" \
+                    --json -o "$OUT_DIR/opengrep.json" --quiet "${TARGETS[@]}" 2>"$OUT_DIR/opengrep.err" || true
+                fi
+              fi
+            fi
+            echo "$(($(date +%s) - t0))" > "$OUT_DIR/opengrep.secs"
+          ) &
+          PIDS+=($!)
+
+          # 3. gosec
+          if [ "$RUN_GO" = "true" ] && [ -x "$TOOLS_DIR/bin/gosec" ]; then
+            (
+              t0=$(date +%s)
+              if [ "$MODE" = "full" ]; then
+                "$TOOLS_DIR/bin/gosec" -severity=medium -confidence=medium -quiet -fmt=json -out="$OUT_DIR/gosec.json" ./... 2>"$OUT_DIR/gosec.err" || true
+              elif [ "${#GO_PKGS[@]}" -gt 0 ]; then
+                VALID_PKGS=()
+                for p in "${GO_PKGS[@]}"; do
+                  go list "$p" >/dev/null 2>&1 && VALID_PKGS+=("$p")
+                done
+                if [ "${#VALID_PKGS[@]}" -gt 0 ]; then
+                  "$TOOLS_DIR/bin/gosec" -severity=medium -confidence=medium -quiet -fmt=json -out="$OUT_DIR/gosec.json" "${VALID_PKGS[@]}" 2>"$OUT_DIR/gosec.err" || true
+                fi
+              fi
+              echo "$(($(date +%s) - t0))" > "$OUT_DIR/gosec.secs"
+            ) &
+            PIDS+=($!)
+          fi
+
+          # 4. govulncheck
+          if [ "$RUN_GOVULN" = "true" ] && [ -x "$TOOLS_DIR/bin/govulncheck" ]; then
+            (
+              t0=$(date +%s)
+              "$TOOLS_DIR/bin/govulncheck" -format=text ./... >"$OUT_DIR/govulncheck.txt" 2>"$OUT_DIR/govulncheck.err" || true
+              echo "$(($(date +%s) - t0))" > "$OUT_DIR/govulncheck.secs"
+            ) &
+            PIDS+=($!)
+          fi
+
+          for pid in "${PIDS[@]}"; do
+            wait "$pid" || true
+          done
+
+          python3 - "$OUT_DIR" "$(pwd)" "$MODE" "$NON_BLOCKING" <<'PY'
+          import json, os, re, sys
+
+          out_dir, repo_root, mode, non_blocking = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+
+          changed_lines = {}
+          patch_path = os.path.join(out_dir, "changed.patch")
+          if mode == "diff" and os.path.exists(patch_path):
+              cur_file = None
+              with open(patch_path, errors="replace") as f:
+                  for line in f:
+                      if line.startswith("+++ b/"):
+                          cur_file = line[6:].strip()
+                          changed_lines.setdefault(cur_file, set())
+                      elif cur_file and line.startswith("@@ "):
+                          m = re.search(r"\+(\d+)(?:,(\d+))?", line)
+                          if m:
+                              start = int(m.group(1))
+                              count = int(m.group(2)) if m.group(2) is not None else 1
+                              for ln in range(start, start + max(count, 1)):
+                                  changed_lines[cur_file].add(ln)
+
+          def relpath(p):
+              if p.startswith(repo_root + "/"):
+                  return p[len(repo_root) + 1:]
+              stage = os.path.join(out_dir, "trivy-stage") + "/"
+              if p.startswith(stage):
+                  return p[len(stage):]
+              return p
+
+          def in_diff(rel, line_no):
+              if mode != "diff":
+                  return True
+              if rel not in changed_lines:
+                  return False
+              try:
+                  parts = str(line_no).split("-")
+                  lo, hi = int(parts[0]), int(parts[-1])
+                  return any(ln in changed_lines[rel] for ln in range(lo, hi + 1))
+              except Exception:
+                  return True
+
+          def secs(name):
+              p = os.path.join(out_dir, f"{name}.secs")
+              return open(p).read().strip() + "s" if os.path.exists(p) else "skipped"
+
+          def esc(s):
+              return str(s).replace("|", "\\|").replace("\n", " ").strip()
+
+          findings = []  # (sev, tool, rule, loc, msg)
+          sev_order = {"CRITICAL": 0, "HIGH": 1, "ERROR": 1, "MEDIUM": 2, "WARNING": 2, "LOW": 3, "INFO": 4}
+          filtered_pre = 0
+
+          # 1. Trivy
+          tp = os.path.join(out_dir, "trivy.json")
+          t_counts = {"vuln": 0, "misconfig": 0, "secret": 0}
+          if os.path.exists(tp) and os.path.getsize(tp) > 0:
+              d = json.load(open(tp))
+              for r in d.get("Results") or []:
+                  t = relpath(r.get("Target", ""))
+                  for s in r.get("Secrets") or []:
+                      if in_diff(t, s.get("StartLine", 0)):
+                          t_counts["secret"] += 1
+                          findings.append((s.get("Severity", "CRITICAL"), "Trivy Secret", s.get("RuleID", ""), f"{t}:{s.get('StartLine', 0)}", f"{s.get('Title', 'Secret detected')} (redacted)"))
+                      else:
+                          filtered_pre += 1
+                  for m in r.get("Misconfigurations") or []:
+                      t_counts["misconfig"] += 1
+                      findings.append((m.get("Severity", "HIGH"), "Trivy Misconfig", m.get("ID", ""), t, m.get("Title", "")))
+                  for v in r.get("Vulnerabilities") or []:
+                      t_counts["vuln"] += 1
+                      fix = f" -> fix: {v.get('FixedVersion')}" if v.get("FixedVersion") else " (no fix yet)"
+                      findings.append((v.get("Severity", "HIGH"), "Trivy CVE", v.get("VulnerabilityID", ""), t, f"{v.get('PkgName')}@{v.get('InstalledVersion')}{fix}"))
+
+          # 2. Opengrep
+          op = os.path.join(out_dir, "opengrep.json")
+          og_count = 0
+          if os.path.exists(op) and os.path.getsize(op) > 0:
+              d = json.load(open(op))
+              for r in d.get("results") or []:
+                  p = relpath(r.get("path", ""))
+                  ln = r.get("start", {}).get("line", 0)
+                  if not in_diff(p, ln):
+                      filtered_pre += 1
+                      continue
+                  sev = r.get("extra", {}).get("severity", "WARNING")
+                  mapped = "HIGH" if sev == "ERROR" else ("MEDIUM" if sev == "WARNING" else "LOW")
+                  cid = r.get("check_id", "").split("opengrep-rules.")[-1]
+                  msg = (r.get("extra", {}).get("message", "") or "").splitlines()[0][:120]
+                  og_count += 1
+                  findings.append((mapped, "Opengrep", cid, f"{p}:{ln}", msg))
+
+          # 3. gosec
+          gp = os.path.join(out_dir, "gosec.json")
+          gs_count = 0
+          if os.path.exists(gp) and os.path.getsize(gp) > 0:
+              d = json.load(open(gp))
+              for i in d.get("Issues") or []:
+                  p = relpath(i.get("file", ""))
+                  ln = i.get("line", 0)
+                  if mode == "diff" and not in_diff(p, ln):
+                      filtered_pre += 1
+                      continue
+                  gs_count += 1
+                  findings.append((i.get("severity", "MEDIUM"), "gosec", i.get("rule_id", ""), f"{p}:{ln}", i.get("details", "")))
+
+          # 4. govulncheck
+          vp = os.path.join(out_dir, "govulncheck.txt")
+          gv_called, gv_uncalled = 0, 0
+          if os.path.exists(vp) and os.path.getsize(vp) > 0:
+              txt = open(vp).read()
+              m_aff = re.search(r"Your code is affected by (\d+) vulnerabilit", txt)
+              m_imp = re.search(r"also found (\d+) vulnerabilit.*packages you import", txt)
+              m_req = re.search(r"and (\d+)\s+vulnerabilit.*modules you require", txt)
+              gv_called = int(m_aff.group(1)) if m_aff else 0
+              gv_uncalled = (int(m_imp.group(1)) if m_imp else 0) + (int(m_req.group(1)) if m_req else 0)
+              entries = re.findall(r"Vulnerability #\d+: (GO-\d+-\d+)\n\s+([^\n]+)(?:\n\s+([^\n]+))?[\s\S]*?Found in: ([^\n]+)\n\s+Fixed in: ([^\n]+)", txt)
+              seen = set()
+              for gid, desc, _, found, fixed in entries:
+                  if gid in seen:
+                      continue
+                  seen.add(gid)
+                  findings.append(("HIGH", "govulncheck", gid, "go.mod", f"{found} -> {fixed} ({desc.strip()[:80]})"))
+
+          findings.sort(key=lambda x: (sev_order.get(x[0], 9), x[1], x[3]))
+          high_crit = sum(1 for x in findings if x[0] in ("CRITICAL", "HIGH"))
+          med = sum(1 for x in findings if x[0] == "MEDIUM")
+
+          lines = [
+              "<!-- oss-security-scan -->",
+              f"## OSS Security Scan (`{mode}` mode — non-blocking advisory)",
+              "",
+              f"- **Trivy** ({secs('trivy')}): {t_counts['secret']} secret(s), {t_counts['misconfig']} misconfig(s), {t_counts['vuln']} HIGH/CRITICAL CVE(s)",
+              f"- **Opengrep SAST** ({secs('opengrep')}): {og_count} finding(s)",
+              f"- **gosec** ({secs('gosec')}): {gs_count} finding(s)",
+              f"- **govulncheck** ({secs('govulncheck')}): {gv_called} reachable / {gv_uncalled} unreachable filtered",
+          ]
+          if filtered_pre:
+              lines.append(f"- *Filtered {filtered_pre} pre-existing finding(s) on untouched lines.*")
+          lines.append("")
+
+          if not findings:
+              lines.append("✅ **0 findings** on changed lines/manifests.")
+          else:
+              lines.append(f"⚠️ **{len(findings)} finding(s)** ({high_crit} CRITICAL/HIGH, {med} MEDIUM) — *non-blocking while rolling out*.")
+              lines.append("")
+              lines.append("| Severity | Tool | Rule | Location | Details |")
+              lines.append("| :--- | :--- | :--- | :--- | :--- |")
+              for sev, tool, rule, loc, msg in findings[:40]:
+                  lines.append(f"| `{esc(sev)}` | {esc(tool)} | `{esc(rule)}` | `{esc(loc)}` | {esc(msg)} |")
+              if len(findings) > 40:
+                  lines.append(f"\n*Showing top 40 of {len(findings)} findings. Run `/trivy-scan` locally for full JSON details.*")
+
+          report = "\n".join(lines) + "\n"
+          with open(os.path.join(out_dir, "report.md"), "w") as f:
+              f.write(report)
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a") as f:
+                  f.write(report)
+
+          gh_out = os.environ.get("GITHUB_OUTPUT")
+          if gh_out:
+              with open(gh_out, "a") as f:
+                  f.write(f"finding_count={len(findings)}\n")
+                  f.write(f"high_crit_count={high_crit}\n")
+
+          print(report)
+          if non_blocking != "true" and high_crit > 0:
+              sys.exit(1)
+          PY
+
+      - name: Post or update PR comment
+        if: github.event_name == 'pull_request' && steps.scope.outputs.skip != 'true'
+        uses: actions/github-script@v7
+        env:
+          FINDING_COUNT: ${{ steps.scan.outputs.finding_count }}
+        with:
+          script: |
+            const fs = require('fs');
+            const reportPath = `${process.env.RUNNER_TEMP}/oss-scan-out/report.md`;
+            if (!fs.existsSync(reportPath)) return;
+            const body = fs.readFileSync(reportPath, 'utf8');
+            const findingCount = Number(process.env.FINDING_COUNT || 0);
+            const marker = '<!-- oss-security-scan -->';
+            try {
+              const { data: comments } = await github.rest.issues.listComments({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                per_page: 100,
+              });
+              const existing = comments.find(c => c.body && c.body.includes(marker));
+              if (existing) {
+                await github.rest.issues.updateComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  comment_id: existing.id,
+                  body,
+                });
+              } else if (findingCount > 0) {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: context.issue.number,
+                  body,
+                });
+              }
+            } catch (err) {
+              core.info(`Skipping PR comment (likely read-only fork token): ${err.message}`);
+            }
